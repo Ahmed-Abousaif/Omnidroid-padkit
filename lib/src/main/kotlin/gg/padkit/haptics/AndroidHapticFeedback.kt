@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +42,18 @@ internal class AndroidHapticGenerator(applicationContext: Context) : HapticFeedb
             applicationContext.getSystemService(Vibrator::class.java)
         }
 
+    // Before API 31 each capability query is a binder call; read them once, on first use.
+    private val hasVibrator by lazy(LazyThreadSafetyMode.NONE) { vibrator?.hasVibrator() == true }
+    private val hasAmplitudeControl by lazy(LazyThreadSafetyMode.NONE) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasAmplitudeControl() == true
+    }
+
+    // Intensity rarely changes, so the last effect per type is reused instead of rebuilt per press.
+    private var pressAmplitude = NO_AMPLITUDE
+    private var pressEffect: Any? = null
+    private var releaseAmplitude = NO_AMPLITUDE
+    private var releaseEffect: Any? = null
+
     @Suppress("DEPRECATION")
     override fun generate(
         type: HapticEffect,
@@ -48,20 +61,46 @@ internal class AndroidHapticGenerator(applicationContext: Context) : HapticFeedb
     ) {
         if (!intensity.isFinite() || intensity <= 0f) return
         val output = vibrator ?: return
-        if (!output.hasVibrator()) return
-        val strength = intensity.coerceAtMost(1f)
-        val duration = if (type == HapticEffect.PRESS) 30L else 15L
+        if (!hasVibrator) return
+        val press = type == HapticEffect.PRESS
+        val duration = if (press) PRESS_MILLIS else RELEASE_MILLIS
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val amplitude =
-                if (output.hasAmplitudeControl()) {
-                    (strength * if (type == HapticEffect.PRESS) 255 else 180).roundToInt().coerceIn(1, 255)
+                if (hasAmplitudeControl) {
+                    (intensity.coerceAtMost(1f) * if (press) 255 else 180).roundToInt().coerceIn(1, 255)
                 } else {
                     VibrationEffect.DEFAULT_AMPLITUDE
                 }
-            output.vibrate(VibrationEffect.createOneShot(duration, amplitude))
+            output.vibrate(effect(press, duration, amplitude))
         } else {
             output.vibrate(duration)
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun effect(
+        press: Boolean,
+        duration: Long,
+        amplitude: Int,
+    ): VibrationEffect =
+        if (press) {
+            (pressEffect as? VibrationEffect)?.takeIf { pressAmplitude == amplitude }
+                ?: VibrationEffect.createOneShot(duration, amplitude).also {
+                    pressEffect = it
+                    pressAmplitude = amplitude
+                }
+        } else {
+            (releaseEffect as? VibrationEffect)?.takeIf { releaseAmplitude == amplitude }
+                ?: VibrationEffect.createOneShot(duration, amplitude).also {
+                    releaseEffect = it
+                    releaseAmplitude = amplitude
+                }
+        }
+
+    private companion object {
+        const val PRESS_MILLIS = 30L
+        const val RELEASE_MILLIS = 15L
+        const val NO_AMPLITUDE = Int.MIN_VALUE
     }
 }
 
