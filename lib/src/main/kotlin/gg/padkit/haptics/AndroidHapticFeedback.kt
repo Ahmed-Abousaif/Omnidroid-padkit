@@ -25,16 +25,33 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
-/** Create an Android vibration adapter for Omnidroid actions without constructing a Compose control. */
+/**
+ * Create an Android vibration adapter for Omnidroid actions without constructing a Compose control.
+ * All adapters share one rate limit, because they all drive the same vibrator.
+ */
 fun createAndroidHapticFeedback(context: Context): HapticFeedback = AndroidHapticGenerator(context.applicationContext)
 
-internal class AndroidHapticGenerator(applicationContext: Context) : HapticFeedback {
+/**
+ * Vibrates at once when the vibrator is free, and drops effects that come faster than [rateLimiter] allows.
+ * The system calls run on [executor], which must be serial: it owns the cached capabilities and effects.
+ */
+internal class AndroidHapticGenerator(
+    applicationContext: Context,
+    private val rateLimiter: VibrationRateLimiter = sharedRateLimiter,
+    private val executor: Executor = sharedExecutor,
+) : HapticFeedback {
     private val vibrator =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             applicationContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
@@ -54,13 +71,34 @@ internal class AndroidHapticGenerator(applicationContext: Context) : HapticFeedb
     private var releaseAmplitude = NO_AMPLITUDE
     private var releaseEffect: Any? = null
 
-    @Suppress("DEPRECATION")
+    // A slow vibrator service must not build up a queue of late vibrations.
+    private val sending = AtomicBoolean()
+
     override fun generate(
         type: HapticEffect,
         intensity: Float,
     ) {
         if (!intensity.isFinite() || intensity <= 0f) return
         val output = vibrator ?: return
+        if (sending.get() || !rateLimiter.tryAcquire()) return
+        sending.set(true)
+        executor.execute {
+            try {
+                vibrate(output, type, intensity)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Vibration failed", e)
+            } finally {
+                sending.set(false)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrate(
+        output: Vibrator,
+        type: HapticEffect,
+        intensity: Float,
+    ) {
         if (!hasVibrator) return
         val press = type == HapticEffect.PRESS
         val duration = if (press) PRESS_MILLIS else RELEASE_MILLIS
@@ -101,6 +139,16 @@ internal class AndroidHapticGenerator(applicationContext: Context) : HapticFeedb
         const val PRESS_MILLIS = 30L
         const val RELEASE_MILLIS = 15L
         const val NO_AMPLITUDE = Int.MIN_VALUE
+        const val IDLE_THREAD_SECONDS = 10L
+        const val TAG = "PadKitHaptics"
+
+        val sharedRateLimiter = VibrationRateLimiter()
+
+        // One worker keeps effects in order. It exits when idle.
+        val sharedExecutor: Executor =
+            ThreadPoolExecutor(1, 1, IDLE_THREAD_SECONDS, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+                Thread(task, TAG).apply { isDaemon = true }
+            }.apply { allowCoreThreadTimeOut(true) }
     }
 }
 
